@@ -113,3 +113,20 @@ CREATE TABLE IF NOT EXISTS payments (
 
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_razorpay_id ON payments(razorpay_payment_id);
+
+-- Privacy-safe reply outcome classifications (no customer text or PII stored)
+CREATE TABLE IF NOT EXISTS reply_classifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    channel_account_id TEXT NOT NULL,
+    prompt_revision INTEGER NOT NULL DEFAULT 1,
+    outcome TEXT NOT NULL,
+    topic TEXT,
+    deterministic_flag TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_reply_classifications_account_rev
+    ON reply_classifications(channel_account_id, prompt_revision, created_at);
+CREATE INDEX IF NOT EXISTS idx_reply_classifications_user
+    ON reply_classifications(user_id, created_at);

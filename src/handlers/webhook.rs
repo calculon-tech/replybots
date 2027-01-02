@@ -283,6 +283,31 @@ pub async fn handle_webhook(
                                     e
                                 );
                             } else {
+                                // If the owner stepped into an active bot conversation that had
+                                // already sent at least one bot reply (and wasn't already handed off),
+                                // record a privacy-safe human_takeover signal for prompt scoring.
+                                if let Some(ref prev) = existing {
+                                    if prev.handoff.is_none()
+                                        && prev.ignored_reason.is_none()
+                                        && prev
+                                            .messages
+                                            .iter()
+                                            .any(|m| m.role.as_wire() == "assistant")
+                                    {
+                                        let rec = crate::prompt_health::ClassificationRecord {
+                                            id: format!("cls:echo:{}", generate_id()),
+                                            user_id: account.tenant_id.clone(),
+                                            channel_account_id: account.id.clone(),
+                                            prompt_revision: account.auto_reply.prompt_revision,
+                                            outcome:
+                                                crate::prompt_health::ReplyOutcome::HumanTakeover,
+                                            topic: None,
+                                            deterministic_flag: Some("human_echo".to_string()),
+                                            created_at: now.clone(),
+                                        };
+                                        let _ = save_reply_classification(&db, &rec).await;
+                                    }
+                                }
                                 let bot_label = if !account.name.trim().is_empty() {
                                     account.name.clone()
                                 } else {

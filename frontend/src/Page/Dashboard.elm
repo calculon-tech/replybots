@@ -12,9 +12,9 @@ import BotEditor
 import Browser.Navigation as Nav
 import Char
 import Format
-import Html exposing (Html, a, div, h1, h2, h3, input, label, li, p, section, span, text, ul)
-import Html.Attributes exposing (checked, class, classList, type_)
-import Html.Events exposing (onCheck, onClick)
+import Html exposing (Html, a, button, div, h1, h2, h3, input, label, li, p, section, span, text, ul)
+import Html.Attributes exposing (checked, class, classList, disabled, placeholder, type_, value)
+import Html.Events exposing (onCheck, onClick, onInput)
 import Json.Encode as E
 import Ports
 import RemoteData exposing (RemoteData(..))
@@ -50,6 +50,7 @@ type alias Model =
     , settingsForm : SettingsForm
     , pendingEditId : Maybe String
     , editing : Maybe { id : String, reply : Api.ReplyConfig }
+    , promptGen : PromptGenState
     , verifying : Maybe { id : String, code : String }
     , confirmDisconnect : Maybe String
     , creditsToBuy : Int
@@ -57,6 +58,41 @@ type alias Model =
     , saving : Bool
     , connectingMeta : Bool
     , notice : Maybe ( String, String )
+    }
+
+
+type alias PromptGenState =
+    { open : Bool
+    , urls : List String
+    , notes : String
+    , busy : Bool
+    , summary : Maybe String
+    , sources : List Api.FetchedSource
+    , prevReply : Maybe Api.ReplyConfig
+    }
+
+
+emptyPromptGen : PromptGenState
+emptyPromptGen =
+    { open = False
+    , urls = [ "" ]
+    , notes = ""
+    , busy = False
+    , summary = Nothing
+    , sources = []
+    , prevReply = Nothing
+    }
+
+
+promptGenFromReply : Api.ReplyConfig -> PromptGenState
+promptGenFromReply reply =
+    { emptyPromptGen
+        | urls =
+            if List.isEmpty reply.sourceUrls then
+                [ "" ]
+
+            else
+                reply.sourceUrls
     }
 
 
@@ -171,6 +207,7 @@ init key tab maybeEditId notificationPermission initialError =
             , settingsForm = emptySettingsForm
             , pendingEditId = maybeEditId
             , editing = Nothing
+            , promptGen = emptyPromptGen
             , verifying = Nothing
             , confirmDisconnect = Nothing
             , creditsToBuy = 0
@@ -288,6 +325,15 @@ type Msg
     | RefreshedBilling (Api.Data Api.BillingView)
     | EditReply String Api.ReplyConfig
     | SetEditReply Api.ReplyConfig
+    | TogglePromptGen Bool
+    | SetPromptGenUrl Int String
+    | AddPromptGenUrl
+    | RemovePromptGenUrl Int
+    | SetPromptGenNotes String
+    | GeneratePrompt Bool
+    | GotGeneratedPrompt (Api.Data Api.GeneratedPrompt)
+    | RevertGeneratedDraft
+    | ApplySuggestionRule String
     | CancelEdit
     | SaveReply
     | ToggleBotEnabled Api.WhatsAppAccount
@@ -345,11 +391,20 @@ update msg model =
                 nextEditing =
                     resolvePendingEdit maybeEditId model.channels
 
+                nextPromptGen =
+                    case nextEditing of
+                        Just e ->
+                            promptGenFromReply e.reply
+
+                        Nothing ->
+                            emptyPromptGen
+
                 nextModel =
                     { model
                         | tab = tab
                         , pendingEditId = maybeEditId
                         , editing = nextEditing
+                        , promptGen = nextPromptGen
                         , notice = nextNotice
                         , confirmDisconnect = Nothing
                         , verifying = Nothing
@@ -366,8 +421,16 @@ update msg model =
 
                         Nothing ->
                             model.editing
+
+                nextPromptGen =
+                    case ( model.editing, nextEditing ) of
+                        ( Nothing, Just e ) ->
+                            promptGenFromReply e.reply
+
+                        _ ->
+                            model.promptGen
             in
-            ( { model | channels = result, connectingMeta = False, editing = nextEditing }, Cmd.none )
+            ( { model | channels = result, connectingMeta = False, editing = nextEditing, promptGen = nextPromptGen }, Cmd.none )
 
         RefreshedChannels result ->
             case result of
@@ -570,6 +633,7 @@ update msg model =
         EditReply id reply ->
             ( { model
                 | editing = Just { id = id, reply = reply }
+                , promptGen = promptGenFromReply reply
                 , confirmDisconnect = Nothing
                 , notice = Nothing
               }
@@ -581,8 +645,212 @@ update msg model =
             , Cmd.none
             )
 
+        TogglePromptGen open ->
+            let
+                pg =
+                    model.promptGen
+            in
+            ( { model | promptGen = { pg | open = open }, notice = Nothing }, Cmd.none )
+
+        SetPromptGenUrl idx val ->
+            let
+                pg =
+                    model.promptGen
+
+                nextUrls =
+                    List.indexedMap
+                        (\i u ->
+                            if i == idx then
+                                val
+
+                            else
+                                u
+                        )
+                        pg.urls
+            in
+            ( { model | promptGen = { pg | urls = nextUrls } }, Cmd.none )
+
+        AddPromptGenUrl ->
+            let
+                pg =
+                    model.promptGen
+            in
+            if List.length pg.urls >= 5 then
+                ( model, Cmd.none )
+
+            else
+                ( { model | promptGen = { pg | urls = pg.urls ++ [ "" ] } }, Cmd.none )
+
+        RemovePromptGenUrl idx ->
+            let
+                pg =
+                    model.promptGen
+
+                remaining =
+                    pg.urls
+                        |> List.indexedMap Tuple.pair
+                        |> List.filter (\( i, _ ) -> i /= idx)
+                        |> List.map Tuple.second
+
+                nextUrls =
+                    if List.isEmpty remaining then
+                        [ "" ]
+
+                    else
+                        remaining
+            in
+            ( { model | promptGen = { pg | urls = nextUrls } }, Cmd.none )
+
+        SetPromptGenNotes notes ->
+            let
+                pg =
+                    model.promptGen
+            in
+            ( { model | promptGen = { pg | notes = notes } }, Cmd.none )
+
+        GeneratePrompt applySuggestions ->
+            case model.editing of
+                Just edit ->
+                    let
+                        pg =
+                            model.promptGen
+
+                        cleanedUrls =
+                            pg.urls
+                                |> List.map String.trim
+                                |> List.filter (not << String.isEmpty)
+                    in
+                    ( { model
+                        | promptGen = { pg | busy = True, open = True }
+                        , notice = Nothing
+                      }
+                    , Api.generatePrompt edit.id
+                        { urls = cleanedUrls
+                        , notes = String.trim pg.notes
+                        , applySuggestions = applySuggestions
+                        }
+                        GotGeneratedPrompt
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        GotGeneratedPrompt result ->
+            let
+                pg =
+                    model.promptGen
+            in
+            case result of
+                Success generated ->
+                    let
+                        prevReply =
+                            case pg.prevReply of
+                                Just existing ->
+                                    Just existing
+
+                                Nothing ->
+                                    Maybe.map .reply model.editing
+
+                        nextEditing =
+                            Maybe.map
+                                (\e ->
+                                    let
+                                        r =
+                                            e.reply
+                                    in
+                                    { e
+                                        | reply =
+                                            { r
+                                                | botPrompt = generated.botPrompt
+                                                , rules = generated.rules
+                                                , sourceUrls = generated.sourceUrls
+                                            }
+                                    }
+                                )
+                                model.editing
+
+                        nextBilling =
+                            RemoteData.map
+                                (\b -> { b | balance = generated.creditsRemaining })
+                                model.billing
+
+                        nextUrls =
+                            if List.isEmpty generated.sourceUrls then
+                                pg.urls
+
+                            else
+                                generated.sourceUrls
+                    in
+                    ( { model
+                        | editing = nextEditing
+                        , billing = nextBilling
+                        , promptGen =
+                            { pg
+                                | busy = False
+                                , urls = nextUrls
+                                , summary = Just generated.summary
+                                , sources = generated.sources
+                                , prevReply = prevReply
+                            }
+                        , notice = Nothing
+                      }
+                    , Cmd.none
+                    )
+
+                Failure err ->
+                    ( { model
+                        | promptGen = { pg | busy = False }
+                        , notice = Just ( "error", Api.errorMessage err )
+                      }
+                    , Cmd.none
+                    )
+
+                _ ->
+                    ( { model | promptGen = { pg | busy = False } }, Cmd.none )
+
+        RevertGeneratedDraft ->
+            let
+                pg =
+                    model.promptGen
+            in
+            case ( model.editing, pg.prevReply ) of
+                ( Just edit, Just prev ) ->
+                    ( { model
+                        | editing = Just { edit | reply = prev }
+                        , promptGen = { pg | summary = Nothing, prevReply = Nothing }
+                      }
+                    , Cmd.none
+                    )
+
+                _ ->
+                    ( model, Cmd.none )
+
+        ApplySuggestionRule matchRule ->
+            case model.editing of
+                Just edit ->
+                    if List.length edit.reply.rules >= 10 then
+                        ( { model | notice = Just ( "error", "You can add up to 10 static rules." ) }, Cmd.none )
+
+                    else
+                        let
+                            r =
+                                edit.reply
+
+                            newRule =
+                                { matchRule = matchRule, replyText = "" }
+                        in
+                        ( { model
+                            | editing = Just { edit | reply = { r | rules = r.rules ++ [ newRule ] } }
+                            , notice = Just ( "info", "Added a static rule draft below — fill in the reply text and save." )
+                          }
+                        , Cmd.none
+                        )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
         CancelEdit ->
-            ( { model | editing = Nothing, pendingEditId = Nothing, notice = Nothing }
+            ( { model | editing = Nothing, promptGen = emptyPromptGen, pendingEditId = Nothing, notice = Nothing }
             , Nav.pushUrl model.key (Route.toPath Route.Dashboard)
             )
 
@@ -601,6 +869,11 @@ update msg model =
                                         |> List.head
                                         |> Maybe.map .name
                                         |> Maybe.withDefault ""
+
+                                sourceUrls =
+                                    model.promptGen.urls
+                                        |> List.map String.trim
+                                        |> List.filter (not << String.isEmpty)
                             in
                             ( { model | saving = True, notice = Nothing }
                             , Api.updateWhatsApp edit.id
@@ -608,6 +881,7 @@ update msg model =
                                 , enabled = edit.reply.enabled
                                 , botPrompt = edit.reply.botPrompt
                                 , rules = edit.reply.rules
+                                , sourceUrls = sourceUrls
                                 }
                                 SavedReply
                             )
@@ -622,6 +896,7 @@ update msg model =
                 , enabled = not account.reply.enabled
                 , botPrompt = account.reply.botPrompt
                 , rules = account.reply.rules
+                , sourceUrls = account.reply.sourceUrls
                 }
                 SavedReply
             )
@@ -643,6 +918,7 @@ update msg model =
                     ( { model
                         | saving = False
                         , editing = Nothing
+                        , promptGen = emptyPromptGen
                         , pendingEditId = Nothing
                         , notice = Just ( "success", "Saved." )
                         , channels =
@@ -1518,7 +1794,7 @@ accountCard model botPresets account =
             , span [ class "connected-phone" ] [ text account.displayPhoneNumber ]
             , replyPill account.reply.enabled
             ]
-        , accountStatsRow account.stats
+        , accountStatsRow account
         , case editing of
             Just edit ->
                 div []
@@ -1528,9 +1804,40 @@ accountCard model botPresets account =
                         , checked = edit.reply.enabled
                         , onCheck = \v -> SetEditReply (setEnabled v edit.reply)
                         }
+                    , promptHealthPanel model account.promptHealth
+                    , promptToolsBar model.promptGen
+                    , if model.promptGen.open then
+                        promptGenPanel model
+
+                      else
+                        text ""
+                    , case model.promptGen.summary of
+                        Just summary ->
+                            div [ class "prompt-draft-bar" ]
+                                [ Ui.banner "info" (summary ++ " Review the draft below and click Save to make it live.")
+                                , case model.promptGen.prevReply of
+                                    Just _ ->
+                                        Ui.button
+                                            { label = "Revert draft"
+                                            , onClick = RevertGeneratedDraft
+                                            , primary = False
+                                            , busy = False
+                                            }
+
+                                    Nothing ->
+                                        text ""
+                                ]
+
+                        Nothing ->
+                            text ""
                     , BotEditor.view
                         { idPrefix = "wa-" ++ account.id
-                        , presets = List.map toBotEditorPreset botPresets
+                        , presets =
+                            if model.promptGen.open then
+                                []
+
+                            else
+                                List.map toBotEditorPreset botPresets
                         , config = toBotEditorConfig edit.reply
                         , onSelectPreset = \preset -> SetEditReply (applyPreset preset edit.reply)
                         , onChange = \cfg -> SetEditReply (applyBotConfig cfg edit.reply)
@@ -1738,8 +2045,36 @@ applyBotConfig cfg reply =
     }
 
 
-accountStatsRow : Api.AccountStats -> Html Msg
-accountStatsRow stats =
+accountStatsRow : Api.WhatsAppAccount -> Html Msg
+accountStatsRow account =
+    let
+        stats =
+            account.stats
+
+        health =
+            account.promptHealth
+
+        scoreDisplay =
+            case health.score of
+                Just s ->
+                    String.fromInt s ++ "/100"
+
+                Nothing ->
+                    "—"
+
+        tipCount =
+            List.length health.suggestions
+
+        scoreLabel =
+            if tipCount == 1 then
+                "Prompt · 1 tip"
+
+            else if tipCount > 1 then
+                "Prompt · " ++ String.fromInt tipCount ++ " tips"
+
+            else
+                "Prompt score"
+    in
     div [ class "bot-stats" ]
         [ div [ class "bot-stat" ]
             [ span [ class "bot-stat-value" ] [ text (String.fromInt stats.activeSessions) ]
@@ -1763,6 +2098,213 @@ accountStatsRow stats =
                 [ span [ class "bot-stat-value" ] [ text "0" ]
                 , span [ class "bot-stat-label" ] [ text "Pending handovers" ]
                 ]
+        , if tipCount > 0 then
+            a
+                [ Route.href (Route.DashboardBotEdit account.id)
+                , class "bot-stat bot-stat-alert"
+                ]
+                [ span [ class "bot-stat-value" ] [ text scoreDisplay ]
+                , span [ class "bot-stat-label" ] [ text scoreLabel ]
+                ]
+
+          else
+            div [ class "bot-stat" ]
+                [ span [ class "bot-stat-value" ] [ text scoreDisplay ]
+                , span [ class "bot-stat-label" ] [ text scoreLabel ]
+                ]
+        ]
+
+
+promptToolsBar : PromptGenState -> Html Msg
+promptToolsBar pg =
+    div [ class "prompt-tools-bar" ]
+        [ div [ class "choice-row" ]
+            [ button
+                [ type_ "button"
+                , classList [ ( "choice", True ), ( "is-active", not pg.open ) ]
+                , onClick (TogglePromptGen False)
+                ]
+                [ text "Write / presets" ]
+            , button
+                [ type_ "button"
+                , classList [ ( "choice", True ), ( "is-active", pg.open ) ]
+                , onClick (TogglePromptGen True)
+                ]
+                [ text "Generate from links · 1 credit" ]
+            ]
+        ]
+
+
+promptHealthPanel : Model -> Api.PromptHealth -> Html Msg
+promptHealthPanel model health =
+    if health.sampleSize == 0 && List.isEmpty health.suggestions then
+        text ""
+
+    else
+        let
+            headline =
+                case ( health.score, health.resolutionRate ) of
+                    ( Just s, Just r ) ->
+                        "Prompt score "
+                            ++ String.fromInt s
+                            ++ "/100 · "
+                            ++ String.fromInt r
+                            ++ "% resolved ("
+                            ++ String.fromInt health.sampleSize
+                            ++ " replies)"
+
+                    _ ->
+                        "Collecting reply signals ("
+                            ++ String.fromInt health.sampleSize
+                            ++ "/"
+                            ++ String.fromInt health.minSampleSize
+                            ++ " turns for a score)"
+        in
+        div [ class "prompt-health-panel" ]
+            [ div [ class "prompt-health-head" ]
+                [ span [ class "prompt-health-title" ] [ text headline ]
+                , if not (List.isEmpty health.suggestions) then
+                    Ui.button
+                        { label = "Regenerate with fixes · 1 credit"
+                        , onClick = GeneratePrompt True
+                        , primary = False
+                        , busy = model.promptGen.busy
+                        }
+
+                  else
+                    text ""
+                ]
+            , if List.isEmpty health.suggestions then
+                text ""
+
+              else
+                ul [ class "prompt-suggestions" ]
+                    (List.map
+                        (\s ->
+                            li [ class "prompt-suggestion" ]
+                                [ div [ class "prompt-suggestion-copy" ]
+                                    [ span [ class "prompt-suggestion-title" ] [ text s.title ]
+                                    , span [ class "prompt-suggestion-detail" ] [ text s.detail ]
+                                    ]
+                                , case s.suggestedMatchRule of
+                                    Just matchRule ->
+                                        button
+                                            [ type_ "button"
+                                            , class "btn btn-ghost btn-sm"
+                                            , onClick (ApplySuggestionRule matchRule)
+                                            ]
+                                            [ text "+ Add static rule" ]
+
+                                    Nothing ->
+                                        text ""
+                                ]
+                        )
+                        health.suggestions
+                    )
+            ]
+
+
+promptGenPanel : Model -> Html Msg
+promptGenPanel model =
+    let
+        pg =
+            model.promptGen
+    in
+    div [ class "prompt-gen-panel" ]
+        [ div [ class "field" ]
+            [ label [] [ text "Business website or FAQ links (up to 5)" ]
+            , p [ class "hint" ]
+                [ text "We read these pages to understand your offerings, hours, and policies, then draft a prompt and starter static rules. Costs 1 credit per generation." ]
+            , div []
+                (List.indexedMap
+                    (\idx urlVal ->
+                        div [ class "email-row" ]
+                            [ input
+                                [ type_ "url"
+                                , value urlVal
+                                , placeholder "https://yourbusiness.com/menu"
+                                , onInput (SetPromptGenUrl idx)
+                                ]
+                                []
+                            , if List.length pg.urls > 1 then
+                                button
+                                    [ type_ "button"
+                                    , class "btn btn-ghost btn-sm"
+                                    , onClick (RemovePromptGenUrl idx)
+                                    ]
+                                    [ text "Remove" ]
+
+                              else
+                                text ""
+                            ]
+                    )
+                    pg.urls
+                )
+            , if List.length pg.urls < 5 then
+                button
+                    [ type_ "button"
+                    , class "btn btn-ghost btn-sm"
+                    , onClick AddPromptGenUrl
+                    ]
+                    [ text "+ Add link" ]
+
+              else
+                text ""
+            ]
+        , div [ class "field" ]
+            [ label [] [ text "Tone or extra instructions (optional)" ]
+            , input
+                [ type_ "text"
+                , value pg.notes
+                , placeholder "e.g. Friendly tone, mention same-day delivery in Bengaluru"
+                , onInput SetPromptGenNotes
+                ]
+                []
+            ]
+        , div [ class "card-actions" ]
+            [ Ui.button
+                { label =
+                    if pg.busy then
+                        "Generating draft…"
+
+                    else
+                        "Generate draft · 1 credit"
+                , onClick = GeneratePrompt False
+                , primary = True
+                , busy = pg.busy
+                }
+            ]
+        , if List.isEmpty pg.sources then
+            text ""
+
+          else
+            div [ class "prompt-source-list" ]
+                (List.map
+                    (\src ->
+                        let
+                            pillClass =
+                                case src.status of
+                                    "ok" ->
+                                        "pill pill-ok"
+
+                                    "thin_content" ->
+                                        "pill pill-warn"
+
+                                    _ ->
+                                        "pill pill-danger"
+
+                            labelText =
+                                case src.error of
+                                    Just err ->
+                                        src.url ++ " (" ++ err ++ ")"
+
+                                    Nothing ->
+                                        src.url ++ " · read"
+                        in
+                        span [ class pillClass ] [ text labelText ]
+                    )
+                    pg.sources
+                )
         ]
 
 

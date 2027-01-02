@@ -38,6 +38,7 @@ pub struct AccountView {
     pub reply: ReplyView,
     pub canned_safety_status: String,
     pub stats: AccountStatsView,
+    pub prompt_health: crate::prompt_health::PromptHealthView,
     pub created_at: String,
 }
 
@@ -118,6 +119,8 @@ pub struct ReplyView {
     pub enabled: bool,
     pub bot_prompt: String,
     pub rules: Vec<StaticRule>,
+    pub prompt_revision: u32,
+    pub source_urls: Vec<String>,
     pub wait_seconds: f64,
 }
 
@@ -212,10 +215,17 @@ impl From<&WhatsAppAccount> for AccountView {
                 enabled: a.auto_reply.enabled,
                 bot_prompt: a.auto_reply.bot_prompt.clone(),
                 rules: a.auto_reply.effective_rules(),
+                prompt_revision: a.auto_reply.prompt_revision,
+                source_urls: a.auto_reply.source_urls.clone(),
                 wait_seconds: default_wait_seconds(),
             },
             canned_safety_status: a.canned_safety.status.as_str().to_string(),
             stats: AccountStatsView::default(),
+            prompt_health: crate::prompt_health::PromptHealthView {
+                prompt_revision: a.auto_reply.prompt_revision,
+                min_sample_size: crate::prompt_health::MIN_SAMPLE_SIZE,
+                ..Default::default()
+            },
             created_at: a.created_at.clone(),
         }
     }
@@ -226,6 +236,207 @@ struct ListView {
     accounts: Vec<AccountView>,
     signup: Option<SignupView>,
     bot_presets: Vec<BotPresetView>,
+}
+
+#[derive(Serialize)]
+struct GeneratedPromptResponse {
+    bot_prompt: String,
+    rules: Vec<StaticRule>,
+    summary: String,
+    source_urls: Vec<String>,
+    sources: Vec<crate::fetcher::FetchedSource>,
+    credits_remaining: i64,
+}
+
+async fn load_prompt_health(
+    db: &D1Database,
+    tenant_id: &str,
+    account: &WhatsAppAccount,
+) -> crate::prompt_health::PromptHealthView {
+    let rev = account.auto_reply.prompt_revision;
+    match list_reply_classifications(db, tenant_id, &account.id, rev, 200).await {
+        Ok(records) => crate::prompt_health::compute_prompt_health(rev, &records),
+        Err(e) => {
+            console_log!(
+                "Failed to load reply classifications for {}: {:?}",
+                account.id,
+                e
+            );
+            crate::prompt_health::PromptHealthView {
+                prompt_revision: rev,
+                min_sample_size: crate::prompt_health::MIN_SAMPLE_SIZE,
+                ..Default::default()
+            }
+        }
+    }
+}
+
+async fn handle_generate_prompt(
+    mut req: Request,
+    env: Env,
+    db: &D1Database,
+    tenant_id: &str,
+    account_id: &str,
+) -> Result<Response> {
+    let Some(mut account) = owned(db, tenant_id, account_id).await? else {
+        return super::not_found("WhatsApp number");
+    };
+    let body = match super::read_json(&mut req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+
+    let raw_urls: Vec<String> = match body.get("urls") {
+        Some(val) => match serde_json::from_value(val.clone()) {
+            Ok(v) => v,
+            Err(_) => return super::invalid("urls must be an array of URL strings."),
+        },
+        None => account.auto_reply.source_urls.clone(),
+    };
+    let urls = match crate::fetcher::validate_source_urls(&raw_urls) {
+        Ok(u) => u,
+        Err(msg) => return super::invalid(msg),
+    };
+
+    let notes = body
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if notes.chars().count() > 500 {
+        return super::invalid("Notes must be 500 characters or fewer.");
+    }
+
+    let apply_suggestions = body
+        .get("apply_suggestions")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let health = load_prompt_health(db, tenant_id, &account).await;
+    let active_suggestions = if apply_suggestions {
+        health.suggestions.clone()
+    } else {
+        Vec::new()
+    };
+
+    if urls.is_empty() && notes.is_empty() && active_suggestions.is_empty() {
+        return super::invalid(
+            "Add at least one website link or a short note about your business.",
+        );
+    }
+
+    // Per-tenant rate limit (10 generations/hour) to protect Workers & AI budgets.
+    let bucket = format!("promptgen:{tenant_id}");
+    if !take_rate_limit_slot(db, &bucket, 10, 3_600).await? {
+        return super::error(
+            "rate_limited",
+            "Too many prompt generations this hour. Please try again later.",
+            429,
+        );
+    }
+
+    let tenant = get_tenant(db, tenant_id).await?.unwrap_or_default();
+    let metered = tenant.plan.is_metered();
+    if !crate::billing::try_deduct_generation(db, tenant_id, metered).await? {
+        return super::error(
+            "insufficient_credits",
+            "You need at least 1 credit to generate a prompt. Top up in the Credits tab.",
+            402,
+        );
+    }
+
+    let dev_mode = crate::dev_bypass::active(&env);
+    let mut fetched_sources = Vec::with_capacity(urls.len());
+    for url in &urls {
+        fetched_sources.push(crate::fetcher::fetch_url_source(&env, url, dev_mode).await);
+    }
+
+    let any_readable = fetched_sources.iter().any(|s| !s.text.trim().is_empty());
+
+    if !urls.is_empty() && !any_readable && notes.is_empty() && active_suggestions.is_empty() {
+        let _ = crate::billing::restore_generation_credit(db, tenant_id, metered).await;
+        return super::error(
+            "sources_unreadable",
+            "Could not read text from the provided links. Check the URLs or add a short business note.",
+            422,
+        );
+    }
+
+    let onboarding = get_onboarding(db, tenant_id).await.unwrap_or_default();
+    let business_name = if !onboarding.business.name.trim().is_empty() {
+        onboarding.business.name.trim().to_string()
+    } else {
+        account.name.clone()
+    };
+
+    let brief = if any_readable {
+        match crate::ai::extract_business_brief(&env, &business_name, &fetched_sources).await {
+            Ok(b) => b,
+            Err(e) => {
+                console_log!("Prompt brief extraction failed: {:?}", e);
+                let _ = crate::billing::restore_generation_credit(db, tenant_id, metered).await;
+                return super::error(
+                    "generation_failed",
+                    "Could not analyze your links right now. Your credit was refunded.",
+                    502,
+                );
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    let draft = match crate::ai::synthesize_prompt_draft(
+        &env,
+        &business_name,
+        &brief,
+        &account.auto_reply.bot_prompt,
+        notes,
+        &active_suggestions,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            console_log!("Prompt synthesis failed: {:?}", e);
+            let _ = crate::billing::restore_generation_credit(db, tenant_id, metered).await;
+            return super::error(
+                "generation_failed",
+                "Could not generate a prompt draft right now. Your credit was refunded.",
+                502,
+            );
+        }
+    };
+
+    let combined_safety = static_rules_safety_text(&draft.bot_prompt, &draft.rules);
+    let verdict = safety::classify_text(&env, &combined_safety).await;
+    if matches!(verdict, safety::SafetyVerdict::Rejected { .. }) {
+        let _ = crate::billing::restore_generation_credit(db, tenant_id, metered).await;
+        return super::error(
+            "safety_rejected",
+            "The generated draft could not pass safety review. Try different links or notes; your credit was refunded.",
+            422,
+        );
+    }
+
+    // Persist the validated source URLs for easy regeneration without overwriting the live prompt.
+    if !urls.is_empty() && account.auto_reply.source_urls != urls {
+        account.auto_reply.source_urls = urls.clone();
+        account.updated_at = now_iso();
+        let _ = save_whatsapp_account(db, &account).await;
+    }
+
+    let mut bill = get_tenant_billing(db, tenant_id).await.unwrap_or_default();
+    crate::billing::refresh_billing(&mut bill);
+
+    super::json(&GeneratedPromptResponse {
+        bot_prompt: draft.bot_prompt,
+        rules: draft.rules,
+        summary: draft.summary,
+        source_urls: account.auto_reply.source_urls,
+        sources: fetched_sources,
+        credits_remaining: bill.total_remaining(),
+    })
 }
 
 fn bot_presets_for(business_name: &str) -> Vec<BotPresetView> {
@@ -266,6 +477,7 @@ pub async fn handle(mut req: Request, env: Env, rest: &[&str]) -> Result<Respons
                     .await
                     .unwrap_or_default()
                     .into();
+                view.prompt_health = load_prompt_health(&db, &tenant_id, account).await;
                 views.push(view);
             }
             super::json(&ListView {
@@ -450,6 +662,19 @@ pub async fn handle(mut req: Request, env: Env, rest: &[&str]) -> Result<Respons
                 safety_dirty = true;
             }
 
+            if let Some(raw_urls_val) = reply_src.get("source_urls") {
+                let raw_urls: Vec<String> = match serde_json::from_value(raw_urls_val.clone()) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        return super::invalid("source_urls must be an array of URL strings.")
+                    }
+                };
+                match crate::fetcher::validate_source_urls(&raw_urls) {
+                    Ok(cleaned_urls) => account.auto_reply.source_urls = cleaned_urls,
+                    Err(msg) => return super::invalid(msg),
+                }
+            }
+
             if safety_dirty {
                 let combined = account.auto_reply.safety_text();
                 let content_hash = sha256_hex(&combined);
@@ -457,9 +682,15 @@ pub async fn handle(mut req: Request, env: Env, rest: &[&str]) -> Result<Respons
                 account.canned_safety = safety::verdict_to_state(verdict, content_hash);
             }
 
+            let prompt_changed = should_reset_sessions(&prev_reply, &account.auto_reply);
+            if prompt_changed {
+                account.auto_reply.prompt_revision =
+                    account.auto_reply.prompt_revision.saturating_add(1);
+            }
+
             account.updated_at = now_iso();
             save_whatsapp_account(&db, &account).await?;
-            if should_reset_sessions(&prev_reply, &account.auto_reply) {
+            if prompt_changed {
                 if let Err(e) =
                     clear_channel_account_sessions(&db, &tenant_id, &Channel::WhatsApp, &account.id)
                         .await
@@ -476,7 +707,12 @@ pub async fn handle(mut req: Request, env: Env, rest: &[&str]) -> Result<Respons
                 .await
                 .unwrap_or_default()
                 .into();
+            view.prompt_health = load_prompt_health(&db, &tenant_id, &account).await;
             super::json(&view)
+        }
+
+        (Method::Post, [id, "generate-prompt"]) => {
+            handle_generate_prompt(req, env, &db, &tenant_id, id).await
         }
 
         (Method::Post, [id, "request-code"]) => {

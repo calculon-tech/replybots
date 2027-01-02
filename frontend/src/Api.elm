@@ -14,11 +14,15 @@ module Api exposing
     , DemoConfig
     , DemoPersona
     , DemoReply
+    , FetchedSource
+    , GeneratedPrompt
     , Handover
     , MetaSignup
     , NotificationSettings
     , Order
     , Pricing
+    , PromptHealth
+    , PromptSuggestion
     , ReplyConfig
     , Session
     , SettingsView
@@ -35,6 +39,7 @@ module Api exposing
     , emptyBasics
     , encodeStaticRule
     , errorMessage
+    , generatePrompt
     , get
     , getBilling
     , getBootstrap
@@ -666,6 +671,54 @@ emptyAccountStats =
     }
 
 
+type alias PromptSuggestion =
+    { id : String
+    , kind : String
+    , title : String
+    , detail : String
+    , topic : Maybe String
+    , suggestedMatchRule : Maybe String
+    }
+
+
+type alias PromptHealth =
+    { promptRevision : Int
+    , sampleSize : Int
+    , minSampleSize : Int
+    , score : Maybe Int
+    , resolutionRate : Maybe Int
+    , suggestions : List PromptSuggestion
+    }
+
+
+emptyPromptHealth : PromptHealth
+emptyPromptHealth =
+    { promptRevision = 1
+    , sampleSize = 0
+    , minSampleSize = 10
+    , score = Nothing
+    , resolutionRate = Nothing
+    , suggestions = []
+    }
+
+
+type alias FetchedSource =
+    { url : String
+    , status : String
+    , error : Maybe String
+    }
+
+
+type alias GeneratedPrompt =
+    { botPrompt : String
+    , rules : List StaticRule
+    , summary : String
+    , sourceUrls : List String
+    , sources : List FetchedSource
+    , creditsRemaining : Int
+    }
+
+
 type alias WhatsAppAccount =
     { id : String
     , name : String
@@ -674,6 +727,7 @@ type alias WhatsAppAccount =
     , phoneStatus : String
     , reply : ReplyConfig
     , stats : AccountStats
+    , promptHealth : PromptHealth
     }
 
 
@@ -720,6 +774,8 @@ type alias ReplyConfig =
     { enabled : Bool
     , botPrompt : String
     , rules : List StaticRule
+    , promptRevision : Int
+    , sourceUrls : List String
     }
 
 
@@ -765,7 +821,7 @@ botPresetDecoder =
 
 updateWhatsApp :
     String
-    -> { name : String, enabled : Bool, botPrompt : String, rules : List StaticRule }
+    -> { name : String, enabled : Bool, botPrompt : String, rules : List StaticRule, sourceUrls : List String }
     -> (Data WhatsAppAccount -> msg)
     -> Cmd msg
 updateWhatsApp id args =
@@ -775,9 +831,26 @@ updateWhatsApp id args =
             , ( "enabled", E.bool args.enabled )
             , ( "bot_prompt", E.string args.botPrompt )
             , ( "rules", E.list encodeStaticRule args.rules )
+            , ( "source_urls", E.list E.string args.sourceUrls )
             ]
         )
         whatsAppDecoder
+
+
+generatePrompt :
+    String
+    -> { urls : List String, notes : String, applySuggestions : Bool }
+    -> (Data GeneratedPrompt -> msg)
+    -> Cmd msg
+generatePrompt id args =
+    post ("/api/whatsapp/" ++ id ++ "/generate-prompt")
+        (E.object
+            [ ( "urls", E.list E.string args.urls )
+            , ( "notes", E.string args.notes )
+            , ( "apply_suggestions", E.bool args.applySuggestions )
+            ]
+        )
+        generatedPromptDecoder
 
 
 deleteWhatsApp : String -> (Data () -> msg) -> Cmd msg
@@ -808,7 +881,7 @@ registerWhatsAppNumber id =
 
 whatsAppDecoder : Decoder WhatsAppAccount
 whatsAppDecoder =
-    D.map7 WhatsAppAccount
+    D.map8 WhatsAppAccount
         (D.field "id" D.string)
         (D.field "name" D.string)
         (D.field "phone_number_id" D.string)
@@ -816,6 +889,48 @@ whatsAppDecoder =
         (D.oneOf [ D.field "phone_status" D.string, D.succeed "connected" ])
         (D.field "reply" replyDecoder)
         (withDefault emptyAccountStats (D.field "stats" accountStatsDecoder))
+        (withDefault emptyPromptHealth (D.field "prompt_health" promptHealthDecoder))
+
+
+promptHealthDecoder : Decoder PromptHealth
+promptHealthDecoder =
+    D.map6 PromptHealth
+        (withDefault 1 (D.field "prompt_revision" D.int))
+        (withDefault 0 (D.field "sample_size" D.int))
+        (withDefault 10 (D.field "min_sample_size" D.int))
+        (withDefault Nothing (D.field "score" (D.nullable D.int)))
+        (withDefault Nothing (D.field "resolution_rate" (D.nullable D.int)))
+        (withDefault [] (D.field "suggestions" (D.list promptSuggestionDecoder)))
+
+
+promptSuggestionDecoder : Decoder PromptSuggestion
+promptSuggestionDecoder =
+    D.map6 PromptSuggestion
+        (D.field "id" D.string)
+        (D.field "kind" D.string)
+        (D.field "title" D.string)
+        (D.field "detail" D.string)
+        (withDefault Nothing (D.field "topic" (D.nullable D.string)))
+        (withDefault Nothing (D.field "suggested_match_rule" (D.nullable D.string)))
+
+
+fetchedSourceDecoder : Decoder FetchedSource
+fetchedSourceDecoder =
+    D.map3 FetchedSource
+        (D.field "url" D.string)
+        (D.field "status" D.string)
+        (withDefault Nothing (D.field "error" (D.nullable D.string)))
+
+
+generatedPromptDecoder : Decoder GeneratedPrompt
+generatedPromptDecoder =
+    D.map6 GeneratedPrompt
+        (D.field "bot_prompt" D.string)
+        (withDefault [] (D.field "rules" (D.list staticRuleDecoder)))
+        (withDefault "" (D.field "summary" D.string))
+        (withDefault [] (D.field "source_urls" (D.list D.string)))
+        (withDefault [] (D.field "sources" (D.list fetchedSourceDecoder)))
+        (withDefault 0 (D.field "credits_remaining" D.int))
 
 
 accountStatsDecoder : Decoder AccountStats
@@ -950,10 +1065,12 @@ handoverDecoder =
 
 replyDecoder : Decoder ReplyConfig
 replyDecoder =
-    D.map3 ReplyConfig
+    D.map5 ReplyConfig
         (D.field "enabled" D.bool)
         (D.field "bot_prompt" D.string)
         (withDefault [] (D.field "rules" (D.list staticRuleDecoder)))
+        (withDefault 1 (D.field "prompt_revision" D.int))
+        (withDefault [] (D.field "source_urls" (D.list D.string)))
 
 
 

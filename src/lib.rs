@@ -13,6 +13,7 @@ mod dev_bypass;
 mod email;
 mod escalations;
 mod events_do;
+mod fetcher;
 mod handlers;
 mod helpers;
 mod locale;
@@ -20,6 +21,7 @@ mod metrics;
 mod pipeline;
 mod preview_replies;
 mod prompt;
+mod prompt_health;
 mod risk;
 mod safety;
 mod shell;
@@ -125,6 +127,11 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     console_error_panic_hook::set_once();
     escalations::run_24h_connect_reminders(&env).await;
     escalations::run_whatsapp_digests(&env).await;
+    if let Ok(db) = env.d1("DB") {
+        if let Err(e) = storage::prune_old_reply_classifications(&db, 30).await {
+            console_log!("Failed to prune reply classifications: {:?}", e);
+        }
+    }
 }
 
 #[event(queue)]

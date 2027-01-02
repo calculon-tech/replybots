@@ -106,6 +106,19 @@ Defined in `migrations/0001_create_schema.sql`.
 | `status` | `TEXT NOT NULL` |
 | `created_at` | `TEXT NOT NULL DEFAULT (datetime('now'))` |
 
+### `reply_classifications`
+
+| Column | Definition |
+|---|---|
+| `id` | `TEXT PRIMARY KEY` |
+| `user_id` | `TEXT NOT NULL` |
+| `channel_account_id` | `TEXT NOT NULL` |
+| `prompt_revision` | `INTEGER NOT NULL DEFAULT 1` |
+| `outcome` | `TEXT NOT NULL` |
+| `topic` | `TEXT` |
+| `deterministic_flag` | `TEXT` |
+| `created_at` | `TEXT NOT NULL DEFAULT (datetime('now'))` |
+
 ## Indexes
 
 | Index | Table | Columns | Unique |
@@ -124,3 +137,5 @@ Defined in `migrations/0001_create_schema.sql`.
 | `idx_messages_conversation` | `messages` | `conversation_id, created_at` | No |
 | `idx_payments_user` | `payments` | `user_id, created_at` | No |
 | `idx_payments_razorpay_id` | `payments` | `razorpay_payment_id` | Yes |
+| `idx_reply_classifications_account_rev` | `reply_classifications` | `channel_account_id, prompt_revision, created_at` | No |
+| `idx_reply_classifications_user` | `reply_classifications` | `user_id, created_at` | No |
