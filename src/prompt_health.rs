@@ -125,8 +125,6 @@ pub fn sanitize_topic(raw: &str) -> Option<String> {
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == ' ' {
                 c
-            } else if c == '_' || c == '-' {
-                ' '
             } else {
                 ' '
             }
@@ -284,7 +282,7 @@ pub fn compute_prompt_health(
         ));
     }
 
-    suggestions.sort_by(|a, b| b.0.cmp(&a.0));
+    suggestions.sort_by_key(|item| std::cmp::Reverse(item.0));
     let top_suggestions = suggestions
         .into_iter()
         .take(MAX_SUGGESTIONS)

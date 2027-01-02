@@ -143,10 +143,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     }
     let seg0 = ip.segments()[0];
     // Unique local (fc00::/7) and link-local (fe80::/10)
-    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    true
+    !((seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80)
 }
 
 /// Fetch a single validated URL and extract clean text/markdown.
