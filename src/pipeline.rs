@@ -720,6 +720,30 @@ async fn handle_auto_reply(
 
     let now_iso = crate::helpers::now_iso();
     let mut session_messages = prior_messages;
+    let prior_bot_reply = session_messages
+        .iter()
+        .rev()
+        .find(|m| m.role.as_wire() == "assistant")
+        .map(|m| m.content.clone());
+    if is_live && matches!(handoff_mode, HandoffMode::None) {
+        if let Some(ref prev_reply) = prior_bot_reply {
+            if let Some(cls) = ai::classify_customer_followup(env, prev_reply, &safe_body).await {
+                let rec = crate::prompt_health::ClassificationRecord {
+                    id: format!("cls:followup:{}", msg.id),
+                    user_id: msg.tenant_id.clone(),
+                    channel_account_id: msg.channel_account_id.clone(),
+                    prompt_revision: config.prompt_revision,
+                    outcome: cls.outcome,
+                    topic: cls.topic,
+                    deterministic_flag: None,
+                    created_at: now_iso.clone(),
+                };
+                if let Err(e) = save_reply_classification(db, &rec).await {
+                    console_log!("Failed to save follow-up classification: {:?}", e);
+                }
+            }
+        }
+    }
     push_user_turn(
         &mut session_messages,
         &safe_body,
@@ -863,6 +887,41 @@ async fn handle_auto_reply(
             "reply_sent",
             if send_canned { "rule" } else { "ai" },
         );
+
+        let deterministic_outcome = if let Some(reason) = risk_reason {
+            Some((
+                crate::prompt_health::ReplyOutcome::RiskGate,
+                Some(reason.as_str().to_string()),
+            ))
+        } else if use_ai && new_handoff {
+            Some((
+                crate::prompt_health::ReplyOutcome::Handoff,
+                Some("handoff".to_string()),
+            ))
+        } else if send_canned {
+            Some((
+                crate::prompt_health::ReplyOutcome::StaticRuleHit,
+                Some("static_rule".to_string()),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((outcome, flag)) = deterministic_outcome {
+            let rec = crate::prompt_health::ClassificationRecord {
+                id: format!("cls:turn:{}", msg.id),
+                user_id: msg.tenant_id.clone(),
+                channel_account_id: msg.channel_account_id.clone(),
+                prompt_revision: config.prompt_revision,
+                outcome,
+                topic: None,
+                deterministic_flag: flag,
+                created_at: now_iso.clone(),
+            };
+            if let Err(e) = save_reply_classification(db, &rec).await {
+                console_log!("Failed to save turn classification: {:?}", e);
+            }
+        }
     }
 
     let action = if send_canned {

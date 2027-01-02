@@ -53,6 +53,7 @@ Mutations (`POST`, `PUT`, `DELETE`) require the `X-Replybots-Request: 1` header 
 | `GET` | `/api/whatsapp/handovers` |
 | `POST` | `/api/whatsapp/handovers/resolve` |
 | `PUT` | `/api/whatsapp` |
+| `POST` | `/api/whatsapp/generate-prompt` |
 | `POST` | `/api/whatsapp/request-code` |
 | `POST` | `/api/whatsapp/verify-code` |
 | `POST` | `/api/whatsapp/register` |

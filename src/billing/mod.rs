@@ -93,6 +93,62 @@ pub async fn restore_credit(db: &D1Database, tenant_id: &str, metered: bool) -> 
     storage::save_tenant_billing(db, tenant_id, &billing).await
 }
 
+/// Pure credit deduction step for non-reply features (e.g. prompt generation).
+/// Consumes 1 credit without incrementing `replies_used`.
+pub(crate) fn deduct_credit_only(billing: &mut TenantBilling, metered: bool, now: &str) -> bool {
+    if !metered {
+        return true;
+    }
+
+    prune_expired_at(billing, now);
+    sort_credits(billing);
+
+    let mut deducted = false;
+    for entry in billing.credits.iter_mut() {
+        if entry.amount > 0 {
+            entry.amount -= 1;
+            deducted = true;
+            break;
+        }
+    }
+
+    billing.credits.retain(|e| e.amount > 0);
+    deducted
+}
+
+/// Pure credit restoration step for non-reply features (does not touch `replies_used`).
+pub(crate) fn restore_credit_only(billing: &mut TenantBilling, metered: bool, now: &str) {
+    if metered {
+        billing.credits.push(CreditEntry {
+            amount: 1,
+            source: CreditSource::Purchase,
+            expires_at: None,
+            granted_at: now.to_string(),
+        });
+    }
+}
+
+/// Try to deduct one credit for a prompt generation (does not increment `replies_used`).
+pub async fn try_deduct_generation(db: &D1Database, tenant_id: &str, metered: bool) -> Result<bool> {
+    let mut billing = storage::get_tenant_billing(db, tenant_id).await?;
+    let allowed = deduct_credit_only(&mut billing, metered, &now_iso());
+    if allowed {
+        storage::save_tenant_billing(db, tenant_id, &billing).await?;
+    }
+    Ok(allowed)
+}
+
+/// Restore one credit after a failed prompt generation.
+pub async fn restore_generation_credit(
+    db: &D1Database,
+    tenant_id: &str,
+    metered: bool,
+) -> Result<()> {
+    let mut billing = storage::get_tenant_billing(db, tenant_id).await?;
+    restore_credit_only(&mut billing, metered, &now_iso());
+    storage::save_tenant_billing(db, tenant_id, &billing).await
+}
+
 /// Grant purchased credits (never expire).
 pub async fn grant_purchased(db: &D1Database, tenant_id: &str, count: i64) -> Result<()> {
     if count <= 0 {
@@ -196,6 +252,28 @@ mod tests {
         restore_one(&mut b, true, now);
         assert_eq!(b.total_remaining(), 1);
         assert_eq!(b.replies_used, 2);
+    }
+
+    #[test]
+    fn deduct_and_restore_credit_only_leaves_replies_used_unchanged() {
+        let mut b = make_billing(vec![entry(1, CreditSource::Purchase, None)]);
+        b.replies_used = 42;
+        let now = "2026-06-01T00:00:00Z";
+
+        assert!(deduct_credit_only(&mut b, true, now));
+        assert_eq!(b.total_remaining(), 0);
+        assert_eq!(b.replies_used, 42);
+
+        assert!(!deduct_credit_only(&mut b, true, now));
+
+        restore_credit_only(&mut b, true, now);
+        assert_eq!(b.total_remaining(), 1);
+        assert_eq!(b.replies_used, 42);
+
+        // Unmetered free plan succeeds without touching balance or replies_used
+        let mut free = TenantBilling::default();
+        assert!(deduct_credit_only(&mut free, false, now));
+        assert_eq!(free.replies_used, 0);
     }
 
     #[test]

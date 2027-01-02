@@ -477,7 +477,13 @@ pub async fn get_channel_reply_config(
 // ============================================================================
 
 pub async fn delete_tenant_data(db: &D1Database, tenant_id: &str) -> Result<()> {
-    for table in &["whatsapp_accounts", "sessions", "signup_states", "messages"] {
+    for table in &[
+        "whatsapp_accounts",
+        "sessions",
+        "signup_states",
+        "messages",
+        "reply_classifications",
+    ] {
         let query = format!("DELETE FROM {} WHERE user_id = ?", table);
         let stmt = db.prepare(&query);
         if let Err(e) = stmt.bind(&[tenant_id.into()])?.run().await {
@@ -1310,26 +1316,153 @@ pub async fn save_onboarding(
 
 /// Share a fixed hourly budget across preview branches using the preview D1.
 pub async fn take_preview_reply_slot(db: &D1Database) -> Result<bool> {
+    take_rate_limit_slot(db, "preview:reply-simulator", 20, 3_600).await
+}
+
+/// Atomically consume one slot from a sliding-window rate-limit bucket in D1.
+pub async fn take_rate_limit_slot(
+    db: &D1Database,
+    bucket_key: &str,
+    limit: i64,
+    ttl_seconds: i64,
+) -> Result<bool> {
     let now = now_epoch_secs();
     let count = db
         .prepare(
             "INSERT INTO rate_limits (bucket_key, count, expires_at)
-             VALUES ('preview:reply-simulator', 1, ?)
+             VALUES (?, 1, ?)
              ON CONFLICT(bucket_key) DO UPDATE SET
                  count = CASE WHEN expires_at <= ? THEN 1 ELSE count + 1 END,
                  expires_at = CASE WHEN expires_at <= ? THEN excluded.expires_at ELSE expires_at END
-             WHERE expires_at <= ? OR count < 20
+             WHERE expires_at <= ? OR count < ?
              RETURNING count",
         )
         .bind(&[
-            JsValue::from((now + 3_600) as f64),
+            bucket_key.into(),
+            JsValue::from((now + ttl_seconds) as f64),
             JsValue::from(now as f64),
             JsValue::from(now as f64),
             JsValue::from(now as f64),
+            JsValue::from(limit as f64),
         ])?
         .first::<i64>(Some("count"))
         .await?;
     Ok(count.is_some())
+}
+
+// ============================================================================
+// Reply Classifications (Privacy-Safe Prompt Health)
+// ============================================================================
+
+pub async fn save_reply_classification(
+    db: &D1Database,
+    rec: &crate::prompt_health::ClassificationRecord,
+) -> Result<()> {
+    let topic_val = match &rec.topic {
+        Some(t) => JsValue::from_str(t),
+        None => JsValue::NULL,
+    };
+    let flag_val = match &rec.deterministic_flag {
+        Some(f) => JsValue::from_str(f),
+        None => JsValue::NULL,
+    };
+    db.prepare(
+        "INSERT OR IGNORE INTO reply_classifications
+           (id, user_id, channel_account_id, prompt_revision, outcome, topic, deterministic_flag, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&[
+        rec.id.as_str().into(),
+        rec.user_id.as_str().into(),
+        rec.channel_account_id.as_str().into(),
+        JsValue::from(rec.prompt_revision as f64),
+        rec.outcome.as_str().into(),
+        topic_val,
+        flag_val,
+        rec.created_at.as_str().into(),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn list_reply_classifications(
+    db: &D1Database,
+    tenant_id: &str,
+    channel_account_id: &str,
+    prompt_revision: u32,
+    limit: u32,
+) -> Result<Vec<crate::prompt_health::ClassificationRecord>> {
+    let rows = db
+        .prepare(
+            "SELECT id, user_id, channel_account_id, prompt_revision, outcome, topic, deterministic_flag, created_at
+             FROM reply_classifications
+             WHERE user_id = ? AND channel_account_id = ? AND prompt_revision = ?
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(&[
+            tenant_id.into(),
+            channel_account_id.into(),
+            JsValue::from(prompt_revision as f64),
+            JsValue::from(limit as f64),
+        ])?
+        .all()
+        .await?
+        .results::<serde_json::Value>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let outcome_str = row.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(outcome) = crate::prompt_health::ReplyOutcome::from_wire(outcome_str) else {
+            continue;
+        };
+        out.push(crate::prompt_health::ClassificationRecord {
+            id: row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            user_id: row
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            channel_account_id: row
+                .get("channel_account_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            prompt_revision: row
+                .get("prompt_revision")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as u32,
+            outcome,
+            topic: row
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            deterministic_flag: row
+                .get("deterministic_flag")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            created_at: row
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn prune_old_reply_classifications(db: &D1Database, days_to_keep: u32) -> Result<()> {
+    let cutoff = format!("-{days_to_keep} days");
+    db.prepare("DELETE FROM reply_classifications WHERE created_at < datetime('now', ?)")
+        .bind(&[cutoff.as_str().into()])?
+        .run()
+        .await?;
+    Ok(())
 }
 
 pub async fn get_rate_limit(db: &D1Database, bucket_key: &str) -> Result<i64> {

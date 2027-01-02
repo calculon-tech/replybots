@@ -749,9 +749,89 @@
 
 .bot-stats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin: 0 0 14px;
+}
+@media (max-width: 720px) {
+  .bot-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.prompt-tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.prompt-gen-panel,
+.prompt-health-panel {
+  border: 1px solid var(--hair-2);
+  background: var(--cream);
+  padding: 12px 14px;
+  margin: 10px 0 14px;
+}
+.prompt-health-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.prompt-health-title {
+  font-family: var(--f-mono);
+  font-size: 13px;
+  font-weight: 600;
+}
+.prompt-suggestions {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.prompt-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+.prompt-suggestion-copy {
+  flex: 1 1 240px;
+  font-size: 13px;
+}
+.prompt-suggestion-title {
+  display: block;
+  font-weight: 600;
+  color: var(--ink);
+}
+.prompt-suggestion-detail {
+  display: block;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.prompt-source-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.prompt-draft-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 10px 0;
 }
 .bot-stat {
   display: flex;

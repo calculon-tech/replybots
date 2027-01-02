@@ -143,6 +143,13 @@ pub struct ReplyConfig {
     /// Optional list of static rules checked before falling back to AI generation.
     #[serde(default)]
     pub rules: Vec<StaticRule>,
+    /// Monotonically increasing revision incremented whenever `bot_prompt` or `rules` changes.
+    /// Scopes reply classifications and prompt effectiveness scores to the active prompt.
+    #[serde(default = "default_prompt_revision")]
+    pub prompt_revision: u32,
+    /// Saved business URLs used by the link-aware prompt generator (max 5).
+    #[serde(default)]
+    pub source_urls: Vec<String>,
     /// Maximum seconds to wait from the first inbound message before replying to a burst.
     /// 0 = reply immediately (no buffering).
     #[serde(default = "default_wait_seconds")]
@@ -159,12 +166,18 @@ pub struct ReplyConfig {
     pub match_rule: String,
 }
 
+pub fn default_prompt_revision() -> u32 {
+    1
+}
+
 impl Default for ReplyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             bot_prompt: crate::prompt::default_bot_prompt(),
             rules: Vec::new(),
+            prompt_revision: default_prompt_revision(),
+            source_urls: Vec::new(),
             wait_seconds: default_wait_seconds(),
             access_token: None,
             response: None,

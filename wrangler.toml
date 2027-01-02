@@ -1,6 +1,6 @@
 name = "replybots"
 main = "build/index.js"
-compatibility_date = "2024-01-01"
+compatibility_date = "2026-03-24"
 keep_vars = true
 
 [build]
@@ -41,6 +41,12 @@ database_id = "16aed6cb-c485-4a5f-96f9-ad1bace83f76"
 # ============================================================================
 [ai]
 binding = "AI"
+
+# ============================================================================
+# Browser Rendering (Browser Run) for link-aware prompt generation.
+# ============================================================================
+[browser]
+binding = "BROWSER"
 
 # ============================================================================
 # Outbound email notifications (platform-to-tenant handoff alerts only).
