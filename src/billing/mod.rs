@@ -129,7 +129,11 @@ pub(crate) fn restore_credit_only(billing: &mut TenantBilling, metered: bool, no
 }
 
 /// Try to deduct one credit for a prompt generation (does not increment `replies_used`).
-pub async fn try_deduct_generation(db: &D1Database, tenant_id: &str, metered: bool) -> Result<bool> {
+pub async fn try_deduct_generation(
+    db: &D1Database,
+    tenant_id: &str,
+    metered: bool,
+) -> Result<bool> {
     let mut billing = storage::get_tenant_billing(db, tenant_id).await?;
     let allowed = deduct_credit_only(&mut billing, metered, &now_iso());
     if allowed {

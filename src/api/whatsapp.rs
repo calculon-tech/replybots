@@ -320,7 +320,9 @@ async fn handle_generate_prompt(
     };
 
     if urls.is_empty() && notes.is_empty() && active_suggestions.is_empty() {
-        return super::invalid("Add at least one website link or a short note about your business.");
+        return super::invalid(
+            "Add at least one website link or a short note about your business.",
+        );
     }
 
     // Per-tenant rate limit (10 generations/hour) to protect Workers & AI budgets.
@@ -349,9 +351,7 @@ async fn handle_generate_prompt(
         fetched_sources.push(crate::fetcher::fetch_url_source(&env, url, dev_mode).await);
     }
 
-    let any_readable = fetched_sources
-        .iter()
-        .any(|s| !s.text.trim().is_empty());
+    let any_readable = fetched_sources.iter().any(|s| !s.text.trim().is_empty());
 
     if !urls.is_empty() && !any_readable && notes.is_empty() && active_suggestions.is_empty() {
         let _ = crate::billing::restore_generation_credit(db, tenant_id, metered).await;
@@ -665,7 +665,9 @@ pub async fn handle(mut req: Request, env: Env, rest: &[&str]) -> Result<Respons
             if let Some(raw_urls_val) = reply_src.get("source_urls") {
                 let raw_urls: Vec<String> = match serde_json::from_value(raw_urls_val.clone()) {
                     Ok(u) => u,
-                    Err(_) => return super::invalid("source_urls must be an array of URL strings."),
+                    Err(_) => {
+                        return super::invalid("source_urls must be an array of URL strings.")
+                    }
                 };
                 match crate::fetcher::validate_source_urls(&raw_urls) {
                     Ok(cleaned_urls) => account.auto_reply.source_urls = cleaned_urls,

@@ -348,7 +348,10 @@ mod tests {
 
     #[test]
     fn sanitize_topic_rejects_pii_and_urls() {
-        assert_eq!(sanitize_topic("store_hours"), Some("store hours".to_string()));
+        assert_eq!(
+            sanitize_topic("store_hours"),
+            Some("store hours".to_string())
+        );
         assert_eq!(sanitize_topic("john@example.com"), None);
         assert_eq!(sanitize_topic("+91 9876543210"), None);
         assert_eq!(sanitize_topic("https://example.com"), None);

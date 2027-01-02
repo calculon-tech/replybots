@@ -403,7 +403,9 @@ pub async fn synthesize_prompt_draft(
             let fixes: Vec<&str> = suggestions.iter().map(|s| s.title.as_str()).collect();
             prompt.push_str(&format!(" Be sure to address: {}.", fixes.join("; ")));
         }
-        prompt.push_str(" Hand over to a human for custom quotes, refunds, or anything not confirmed.");
+        prompt.push_str(
+            " Hand over to a human for custom quotes, refunds, or anything not confirmed.",
+        );
         return Ok(GeneratedPromptDraft {
             bot_prompt: prompt,
             rules: vec![crate::types::StaticRule {
@@ -698,7 +700,10 @@ mod tests {
             r#"{"outcome":"unanswered_gap","topic":"Delivery_Time","confidence":0.88}"#,
         )
         .unwrap();
-        assert_eq!(ok.outcome, crate::prompt_health::ReplyOutcome::UnansweredGap);
+        assert_eq!(
+            ok.outcome,
+            crate::prompt_health::ReplyOutcome::UnansweredGap
+        );
         assert_eq!(ok.topic.as_deref(), Some("delivery time"));
 
         // Low confidence is ignored

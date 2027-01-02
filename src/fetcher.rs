@@ -224,11 +224,10 @@ async fn fetch_via_browser_binding(
         return None;
     }
 
-    let quick_action_val =
-        match js_sys::Reflect::get(&browser, &JsValue::from_str("quickAction")) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(format!("BROWSER.quickAction lookup failed: {:?}", e))),
-        };
+    let quick_action_val = match js_sys::Reflect::get(&browser, &JsValue::from_str("quickAction")) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(format!("BROWSER.quickAction lookup failed: {:?}", e))),
+    };
     let quick_action: js_sys::Function = match quick_action_val.dyn_into() {
         Ok(f) => f,
         Err(_) => {
@@ -255,12 +254,11 @@ async fn fetch_via_browser_binding(
         Ok(v) => v,
         Err(e) => return Some(Err(format!("quickAction call failed: {:?}", e))),
     };
-    let res_val = match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise_val))
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return Some(Err(format!("quickAction promise rejected: {:?}", e))),
-    };
+    let res_val =
+        match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(promise_val)).await {
+            Ok(v) => v,
+            Err(e) => return Some(Err(format!("quickAction promise rejected: {:?}", e))),
+        };
 
     if let Ok(status_val) = js_sys::Reflect::get(&res_val, &JsValue::from_str("status")) {
         if let Some(status) = status_val.as_f64() {
@@ -283,15 +281,18 @@ async fn fetch_via_browser_binding(
         Ok(p) => p,
         Err(e) => return Some(Err(format!("Response.text() call failed: {:?}", e))),
     };
-    let text_val = match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(text_promise))
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return Some(Err(format!("Response.text() rejected: {:?}", e))),
-    };
+    let text_val =
+        match wasm_bindgen_futures::JsFuture::from(js_sys::Promise::from(text_promise)).await {
+            Ok(v) => v,
+            Err(e) => return Some(Err(format!("Response.text() rejected: {:?}", e))),
+        };
     let raw = match text_val.as_string() {
         Some(s) => s,
-        None => return Some(Err("Browser Rendering response was not a string".to_string())),
+        None => {
+            return Some(Err(
+                "Browser Rendering response was not a string".to_string()
+            ))
+        }
     };
 
     Some(parse_browser_rendering_markdown(&raw))
@@ -330,7 +331,10 @@ async fn fetch_direct_html(original_url: &str, mut current_url: String) -> Fetch
             "User-Agent",
             "ReplybotsPromptBot/1.0 (+https://replybots.app)",
         );
-        let _ = headers.set("Accept", "text/html, text/plain;q=0.9, application/xhtml+xml;q=0.8");
+        let _ = headers.set(
+            "Accept",
+            "text/html, text/plain;q=0.9, application/xhtml+xml;q=0.8",
+        );
 
         let mut init = RequestInit::new();
         init.with_method(Method::Get)
@@ -423,7 +427,8 @@ async fn fetch_direct_html(original_url: &str, mut current_url: String) -> Fetch
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        let is_plain = content_type.contains("text/plain") || content_type.contains("application/json");
+        let is_plain =
+            content_type.contains("text/plain") || content_type.contains("application/json");
         let is_html = content_type.is_empty()
             || content_type.contains("text/html")
             || content_type.contains("application/xhtml+xml");
